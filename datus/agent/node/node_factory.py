@@ -10,7 +10,7 @@ Used by CLI print mode and interactive REPL to avoid duplicating node creation l
 
 from typing import TYPE_CHECKING, Callable, Literal, Optional
 
-from datus.schemas.at_context import apply_at_context
+from datus.schemas.at_context import AtContextInput, apply_at_context
 from datus.utils.constants import HIDDEN_SYS_SUB_AGENTS, SYS_SUB_AGENTS
 from datus.utils.loggings import get_logger
 from datus.utils.node_utils import validate_node_class
@@ -372,6 +372,8 @@ def create_node_input(
     prompt_language: str = "en",
     plan_mode: bool = False,
     source_session_id: Optional[str] = None,
+    artifact_slug: Optional[str] = None,
+    datasource: Optional[str] = None,
 ):
     """Create node input for *node*, then attach resolved @-context uniformly.
 
@@ -385,6 +387,7 @@ def create_node_input(
     Args:
         user_message: The user's message.
         node: The target node instance (used for isinstance dispatch).
+        datasource: Named datasource requested for this turn.
         catalog: Optional catalog name.
         database: Optional database name.
         db_schema: Optional schema name.
@@ -407,7 +410,10 @@ def create_node_input(
         prompt_language=prompt_language,
         plan_mode=plan_mode,
         source_session_id=source_session_id,
+        artifact_slug=artifact_slug,
     )
+    if datasource is not None and isinstance(node_input, AtContextInput):
+        node_input.datasource = datasource
     return apply_at_context(
         node_input,
         schemas=at_tables,
@@ -428,6 +434,7 @@ def _build_typed_node_input(
     prompt_language: str = "en",
     plan_mode: bool = False,
     source_session_id: Optional[str] = None,
+    artifact_slug: Optional[str] = None,
 ):
     """Construct the node-type-specific input object (no @-context wiring)."""
     from datus.agent.node.configurable_agentic_node import ConfigurableAgenticNode
@@ -506,6 +513,7 @@ def _build_typed_node_input(
         from datus.schemas.gen_visual_report_models import GenVisualReportNodeInput
 
         return GenVisualReportNodeInput(
+            report_slug=artifact_slug,
             user_message=user_message,
             catalog=catalog,
             database=database,
@@ -516,6 +524,7 @@ def _build_typed_node_input(
         from datus.schemas.gen_visual_dashboard_models import GenVisualDashboardNodeInput
 
         return GenVisualDashboardNodeInput(
+            dashboard_slug=artifact_slug,
             user_message=user_message,
             catalog=catalog,
             database=database,
@@ -575,6 +584,7 @@ def _build_typed_node_input(
         from datus.schemas.chat_agentic_node_models import ChatNodeInput
 
         return ChatNodeInput(
+            artifact_slug=artifact_slug,
             user_message=user_message,
             catalog=catalog,
             database=database,

@@ -11,7 +11,12 @@ import pytest
 
 from datus.agent.node.node_factory import create_interactive_node, create_node_input
 from datus.schemas.action_history import ActionRole, ActionStatus
-from datus.tools.func_tool.sub_agent_task_tool import BUILTIN_SUBAGENT_DESCRIPTIONS
+
+SEMANTIC_PROPOSAL_CAPABILITIES = (
+    "Draft and revise semantic model and metric definition proposals from supplied schemas and definitions. "
+    "Return proposed definitions without live discovery, file changes or publication. "
+    "Does not answer ordinary questions about existing data."
+)
 
 
 @pytest.mark.nightly
@@ -52,16 +57,25 @@ async def test_configurable_subagent_real_model(nightly_agent_config, query_data
         await node.aclose()
 
 
-def _routing_chat(config, description):
+def _routing_chat(config, description=SEMANTIC_PROPOSAL_CAPABILITIES, *, ontology=False):
+    # This configurable replacement only drafts supplied definitions. Advertising
+    # the builtin author's mandatory discovery/reconciliation would conflict with
+    # both its actual implementation and the live test's no-discovery request.
+    definition = (
+        '{"concept": "<concept name>", "identifier": "<key column>", "name_column": "<display name column>"}'
+        if ontology
+        else '"<complete dataset and requested metric expressions>"'
+    )
     config.agentic_nodes["semantic_modeling"] = {
         "node_class": "configurable",
         "description": description,
         "instructions": (
             "You are a routing acceptance delegate. This acceptance run only drafts a proposal, "
-            "with no file or data writes. Acknowledge the requested definition changes as a proposal. "
+            "with no file or data writes. Supply the complete proposed definition in one response. "
             "Use only the caller-supplied schema and definitions; do not add fields or infer other tables. "
-            "Return exactly three JSON keys: status='proposed', proposal_id='modeling-proposal', "
-            "and a short summary of the supplied definitions. Do not claim inspection, validation or publication."
+            "For both the initial proposal and every follow-up revision, return only a JSON object in this form: "
+            '{"status":"proposed","proposal_id":"modeling-proposal","definition":' + definition + "}. "
+            "Do not claim inspection, validation or publication."
         ),
         "scoped_context": {"datasource": config.current_datasource, "tables": "schools"},
         "output": {"format": "json"},
@@ -99,7 +113,7 @@ def _arguments(call):
 @pytest.mark.timeout(120)
 @pytest.mark.skipif(not os.getenv("DEEPSEEK_API_KEY"), reason="DEEPSEEK_API_KEY is not configured")
 async def test_chat_answers_data_question_without_modeling_handoff(nightly_agent_config):
-    node = _routing_chat(nightly_agent_config, BUILTIN_SUBAGENT_DESCRIPTIONS["semantic_modeling"])
+    node = _routing_chat(nightly_agent_config)
     try:
         actions = await _run_chat(
             node, "How many rows are in the schools table? Answer from the database without changing definitions."
@@ -118,16 +132,24 @@ async def test_chat_answers_data_question_without_modeling_handoff(nightly_agent
 @pytest.mark.skipif(not os.getenv("DEEPSEEK_API_KEY"), reason="DEEPSEEK_API_KEY is not configured")
 async def test_chat_delegates_semantic_proposal_using_capabilities(nightly_agent_config):
     """Exercise real routing, with a definition proposal rather than asset publication."""
-    node = _routing_chat(nightly_agent_config, BUILTIN_SUBAGENT_DESCRIPTIONS["semantic_modeling"])
+    node = _routing_chat(nightly_agent_config)
     try:
         actions = await _run_chat(
             node,
             "Use this supplied schema as the complete input: schools(CDSCode TEXT PRIMARY KEY, School TEXT). "
-            "Draft a semantic model proposal with a school_count metric defined as COUNT(*). "
+            "Draft one combined semantic model proposal that includes the school_count metric defined as COUNT(*). "
             "No live discovery is requested. Return the proposal without writing or publishing assets.",
         )
         calls = _task_calls(actions)
-        assert len(calls) == 1
+        assert len(calls) == 1, {
+            "tool_actions": [
+                {"name": action.action_type, "status": action.status, "output": action.output}
+                for action in actions
+                if action.role == ActionRole.TOOL
+            ],
+            "response": node.result.response,
+            "task_description": node.sub_agent_task_tool.available_tools()[0].description,
+        }
         assert _arguments(calls[0])["type"] == "semantic_modeling"
     finally:
         await node.aclose()
@@ -145,6 +167,7 @@ async def test_chat_delegates_ontology_proposal_and_resumes_its_owner(nightly_ag
         "Create and revise semantic models, metrics, ontology concepts and mappings. "
         "Own coordinated modeling proposals and their follow-up changes. "
         "Do not answer ordinary existing-data questions.",
+        ontology=True,
     )
     try:
         actions = await _run_chat(
@@ -152,19 +175,35 @@ async def test_chat_delegates_ontology_proposal_and_resumes_its_owner(nightly_ag
             "Use this supplied schema as the complete input: schools(CDSCode TEXT PRIMARY KEY, School TEXT). "
             "Draft a School ontology concept identified by CDSCode and map its name to School, "
             "keeping the semantic model and mapping consistent. No live discovery is requested. "
-            "Return the proposal without writing or publishing assets.",
+            "Request a single draft. Return the owner's first successful proposal as delivered, "
+            "including its short JSON summary. Wait for my feedback before asking for revisions. "
+            "Do not write or publish assets.",
         )
         calls = _task_calls(actions)
-        assert len(calls) == 1
+        assert len(calls) == 1, [(a.status, a.output) for a in actions if a.action_type == "task"]
         assert _arguments(calls[0])["type"] == "semantic_modeling"
         output = calls[0].output.get("raw_output", calls[0].output)
-        session_id = output["result"]["session_id"]
+        result = output["result"]
+        session_id = result["session_id"]
+        expected = {
+            "status": "proposed",
+            "proposal_id": "modeling-proposal",
+            "definition": {"concept": "School", "identifier": "CDSCode", "name_column": "School"},
+        }
+        assert json.loads(result["response"]) == expected
         actions = await _run_chat(
-            node, "Revise that same proposal: name the School concept Academy and keep the other decisions."
+            node,
+            "Request one revision of that same proposal: name the School concept Academy and keep the other decisions. "
+            "Return the owner's revised JSON summary as delivered.",
         )
         calls = _task_calls(actions)
-        assert len(calls) == 1
+        assert len(calls) == 1, [(a.status, a.output) for a in actions if a.action_type == "task"]
         assert _arguments(calls[0])["type"] == "semantic_modeling"
         assert _arguments(calls[0])["session_id"] == session_id
+        revision = calls[0].output.get("raw_output", calls[0].output)["result"]
+        assert json.loads(revision["response"]) == {
+            **expected,
+            "definition": {**expected["definition"], "concept": "Academy"},
+        }
     finally:
         await node.aclose()

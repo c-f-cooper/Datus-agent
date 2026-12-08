@@ -132,70 +132,50 @@ def env_value(name: str) -> str:
 
 
 def nightly_case_scope() -> list[dict[str, str]]:
-    """Declare daily requirements and deliberate frequency/protocol exclusions.
-
-    Credentials never determine applicability. Explicit capacity opt-ins bring
-    the weekly scenarios into this run and make them ordinary required tests.
-    """
+    """Separate legacy provider suites from the daily credentialed product cases."""
+    excluded = [
+        "tests/integration/cli/test_interactive_init.py::TestInitKimiConnectivity",
+        "tests/regression/test_regression_llm.py",
+        "tests/integration/models/test_claude_model.py",
+        "tests/integration/models/test_claude_subscription.py",
+        "tests/integration/models/test_codex_model.py",
+        "tests/integration/models/test_openrouter_model.py",
+        "tests/integration/models/test_other_models.py",
+        "tests/integration/models/test_qwen_model.py",
+        "tests/integration/models/test_custom_model_preflight.py::test_self_hosted_model_reads_code_from_image",
+    ]
     cases = [
         {
-            "nodeid": "tests/integration/cli/test_init_live.py::test_qwen_scoped_init_supplements_existing_documents",
-            "status": "required",
+            "nodeid": nodeid,
+            "status": "not_applicable",
             "frequency": "nightly",
-            "reason": "Scoped init is a core user-facing flow in the daily product baseline.",
+            "reason": "Nightly live inference is scoped to DeepSeek.",
         }
+        for nodeid in excluded
     ]
     for nodeid, target in (
+        (
+            "tests/integration/models/test_deepseek_capacity_live.py::test_long_input_and_automatic_compaction",
+            "deepseek",
+        ),
+        ("tests/integration/cli/test_init_live.py::test_scoped_init_supplements_existing_documents", "deepseek"),
+        ("tests/integration/cli/test_init_live.py::test_init_large_catalog_in_one_loop", "deepseek"),
         (
             "tests/integration/tools/test_hana_semantic_verification.py::test_hana_derived_metric_bindings_and_business_verification",
             "hana-express",
         ),
         ("tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_join_aggregate", "hana-express"),
         ("tests/integration/agent/test_hana_chat_agentic.py::test_hana_chat_multi_turn", "hana-express"),
-        (
-            "tests/integration/models/test_custom_model_preflight.py::test_self_hosted_model_reads_code_from_image",
-            "self-hosted-vision",
-        ),
     ):
         cases.append(
             {
                 "nodeid": nodeid,
                 "status": "required",
                 "frequency": "nightly",
-                "reason": "A dedicated service group provisions the required real Docker test dependency.",
+                "reason": "A dedicated nightly group supplies the service or credentialed environment.",
                 "target": target,
             }
         )
-    for nodeid, opt_in, reason in (
-        (
-            "tests/integration/cli/test_init_live.py::test_qwen_init_large_catalog_in_one_loop",
-            "DATUS_RUN_LIVE_INIT_SCALE",
-            "The 20,000-table catalog extends the daily init flow as a weekly capacity scenario.",
-        ),
-        (
-            "tests/integration/models/test_qwen_capacity_live.py::test_qwen_long_input_and_automatic_compaction",
-            "DATUS_RUN_LIVE_CAPACITY",
-            "Long-input and compaction capacity extend the daily model baseline on the weekly schedule.",
-        ),
-    ):
-        cases.append(
-            {
-                "nodeid": nodeid,
-                "status": "required" if os.environ.get(opt_in) == "1" else "scheduled_out",
-                "frequency": "weekly",
-                "opt_in_env": opt_in,
-                "reason": reason,
-            }
-        )
-    cases.append(
-        {
-            "nodeid": "tests/integration/tools/test_dosi_hive.py::test_native_inceptor_system_varchar2_metrics",
-            "status": "not_applicable",
-            "frequency": "nightly",
-            "reason": "The provisioned compose target is Apache Hive; Inceptor system views require an Inceptor target.",
-            "target": "apache-hive",
-        }
-    )
     return cases
 
 

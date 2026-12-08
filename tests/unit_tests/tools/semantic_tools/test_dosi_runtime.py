@@ -1062,8 +1062,17 @@ async def test_time_granularity_without_time_dimension_is_structured(make_runtim
 
 
 @pytest.mark.asyncio
-async def test_dry_run_returns_sql_contract(make_runtime):
-    runtime = make_runtime(db_config={"type": "postgresql"})
+@pytest.mark.parametrize(
+    "config,target",
+    [
+        ({"db_config": {"type": "postgresql"}}, "postgres"),
+        ({"db_config": {"type": "external_sql"}}, "external_sql"),
+        ({"dialect": "External_SQL"}, "external_sql"),
+    ],
+)
+async def test_dry_run_returns_sql_contract(make_runtime, fake_binding, config, target):
+    fake_binding.DIALECTS.append("external_sql")
+    runtime = make_runtime(**config)
     result = await runtime.query_metrics(metrics=["revenue"], dry_run=True)
     assert result.columns == ["sql"]
     assert result.data == [{"sql": "SELECT 1 AS compiled"}]
@@ -1072,8 +1081,7 @@ async def test_dry_run_returns_sql_contract(make_runtime):
     assert result.metadata["outputs"] == [{"name": "revenue", "type": "metric"}]
     engine = FakeEngine.instances[-1]
     (call,) = engine.compile_calls
-    # postgresql (Datus vocabulary) normalized to postgres (engine dialect)
-    assert call["dialect"] == "postgres"
+    assert call["dialect"] == target
     assert call["pretty"] is True
     assert not engine.execute_calls
 
@@ -1283,7 +1291,10 @@ def test_list_semantic_models_maps_datasets(make_runtime):
 
 
 @pytest.mark.asyncio
-async def test_validate_semantic_maps_issues(make_runtime, fake_binding):
+async def test_validate_semantic_maps_issues(tmp_path, fake_binding):
+    from datus.tools.semantic_tools.dosi.config import DosiConfig
+    from datus.tools.semantic_tools.dosi.runtime import DosiRuntime
+
     def failing_validate(text):
         return {
             "valid": False,
@@ -1301,19 +1312,40 @@ async def test_validate_semantic_maps_issues(make_runtime, fake_binding):
                     "location": "metrics[0]",
                     "message": "no such column",
                     "hint": "did you mean amount?",
-                }
+                },
+                {
+                    "code": "unknown_column",
+                    "location": "metrics[1]",
+                    "message": "unknown field total",
+                    "hint": "did you mean amount?",
+                },
+                {
+                    "code": "unknown_column",
+                    "location": "metrics[2]",
+                    "message": "unknown field area",
+                    "hint": "did you mean region?",
+                },
             ],
         }
 
     fake_binding.validate = failing_validate
-    runtime = make_runtime()
+    _write_model(tmp_path / "orders.yaml", "orders_model", ["orders"])
+    _write_model(tmp_path / "users.yaml", "users_model", ["users"])
+    runtime = DosiRuntime(DosiConfig(semantic_models_path=str(tmp_path)))
     result = await runtime.validate_semantic()
     assert result.valid is False
-    assert len(result.issues) == 2
+    assert len(result.issues) == 8
     assert result.issues[0].severity == "warning"
     assert result.issues[0].location == "<document>"
     assert "unknown_column" in result.issues[1].message
     assert "did you mean amount?" in result.issues[1].message
+    assert result.issues[2].location == "metrics[1]"
+    assert "unknown field total" in result.issues[2].message
+    assert "did you mean region?" in result.issues[3].message
+    assert sum(issue.message.count("did you mean amount?") for issue in result.issues) == 1
+    assert sum(issue.message.count("did you mean region?") for issue in result.issues) == 1
+    for filename in ("orders.yaml", "users.yaml"):
+        assert sum(f"[semantic_model_file={filename}]" in issue.message for issue in result.issues) == 4
 
 
 @pytest.mark.asyncio

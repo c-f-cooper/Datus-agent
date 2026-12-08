@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from agents import Tool
+from pydantic_core import to_jsonable_python
 
 from datus.configuration.agent_config import AgentConfig
 from datus.configuration.inherited_memory_overrides import inherited_memory
@@ -157,7 +158,7 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "For external dashboard conversion, accept only the bounded visualization phase "
         "after the main agent has followed the conversion workflow. "
         "The subagent picks a fresh slug "
-        "via start_new_dashboard (or reuses one via bind_existing_dashboard), "
+        "via start_new_dashboard (or edits an existing slug directly), "
         "persists each query via save_query_template, write_file's the render/*.jsx "
         "components, then finalizes with validate_render. "
         "Prompt: provide the dashboard question/topic plus the filter dimensions "
@@ -181,7 +182,7 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "A NEW session prompt MUST contain a complete SQL query, optionally with business context. "
         "For follow-up edits, resume the original session and entry using its prior SQL; "
         "the prompt may contain only the requested change and scope reminders. "
-        "Returns JSON with {response, sql_summary_file, tokens_used}."
+        "Returns JSON with {response, sql_summary_file, scope_reference, tokens_used}."
     ),
     "gen_skill": (
         "Create, edit, optimize, or review Datus skills using shared authoring standards. "
@@ -239,6 +240,8 @@ class SubAgentTaskTool:
         self.agent_config = agent_config
         self._allowed_subagents = allowed_subagents
         self._parent_node_name = parent_node_name
+        self._visual_parent_input = None
+        self._visual_intent_timestamp = ""
         self._action_bus: Optional["ActionBus"] = None
         self._interaction_broker: Optional["InteractionBroker"] = None
         self._parent_node: Optional["AgenticNode"] = None
@@ -889,6 +892,8 @@ class SubAgentTaskTool:
             # Iterate the async generator directly (we're already in async context)
             action_history_manager = ActionHistoryManager()
             final_output = None
+            terminal_failure = None
+            task_label = (description or "").strip() or subagent_type
 
             # When parent broker is injected, INTERACTION actions flow through the
             # parent's broker.fetch() → parent merge → CLI, so we must NOT consume
@@ -921,6 +926,16 @@ class SubAgentTaskTool:
                                 action.input["_task_description"] = description
                         first_user_seen = True
 
+                    terminal_error = (
+                        action.role == ActionRole.ASSISTANT
+                        and action.status == ActionStatus.FAILED
+                        and getattr(action, "depth", 0) == 0
+                    )
+                    if terminal_error:
+                        output = action.output if isinstance(action.output, dict) else {}
+                        detail = output.get("error") or action.messages or "The subagent did not complete the task."
+                        terminal_failure = self._task_failure(task_label, detail, output)
+
                     # Forward sub-action to the ActionBus (real-time CoT streaming)
                     if self._action_bus is not None:
                         # The yielded action is also stored in the child node's
@@ -938,6 +953,12 @@ class SubAgentTaskTool:
                             forwarded_action.input = {
                                 **action.input,
                                 "_proxied": action.input.get("function_name") in node.proxied_tool_names,
+                            }
+                        if terminal_error:
+                            forwarded_action.output = terminal_failure
+                            forwarded_action.input = {
+                                **(action.input if isinstance(action.input, dict) else {}),
+                                "_error_reported_by_task_result": True,
                             }
                         forwarded_action.depth = 1
                         if call_id:
@@ -973,9 +994,19 @@ class SubAgentTaskTool:
                     e,
                     exc_info=True,
                 )
-                final_output = {"success": False, "error": f"Subagent stream failed: {e}"}
+                terminal_failure = self._task_failure(task_label, f"Subagent stream failed: {e}")
             finally:
-                self._emit_complete_action(subagent_type, call_id, stream_start_time, tool_count, subagent_status)
+                if terminal_failure is not None:
+                    final_output = terminal_failure
+                    subagent_status = ActionStatus.FAILED
+                self._emit_complete_action(
+                    subagent_type,
+                    call_id,
+                    stream_start_time,
+                    tool_count,
+                    subagent_status,
+                    error=terminal_failure["error"] if terminal_failure is not None else None,
+                )
                 # Release in-memory handles WITHOUT deleting the .db file — the parent
                 # LLM may resume this session_id on a later turn.
                 try:
@@ -1052,6 +1083,15 @@ class SubAgentTaskTool:
             result = result.model_copy(update={"db_read_only": True})
         return result
 
+    @staticmethod
+    def _task_failure(task_label: str, detail: str, output: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return {
+            **(output or {}),
+            "success": False,
+            "error": f"{task_label} failed. {detail}",
+            "task_description": task_label,
+        }
+
     def _emit_complete_action(
         self,
         subagent_type: str,
@@ -1059,6 +1099,8 @@ class SubAgentTaskTool:
         stream_start_time: datetime,
         tool_count: int,
         status: ActionStatus,
+        *,
+        error: Optional[str] = None,
     ) -> None:
         """Emit a ``subagent_complete`` action to signal that a sub-agent has finished."""
         if self._action_bus is None:
@@ -1076,6 +1118,8 @@ class SubAgentTaskTool:
         complete.end_time = datetime.now()
         complete.start_time = stream_start_time
         complete.output = {"subagent_type": subagent_type, "tool_count": tool_count}
+        if error:
+            complete.output["error"] = error
         self._action_bus.put(complete)
 
     # ── input building ─────────────────────────────────────────────────
@@ -1152,6 +1196,29 @@ class SubAgentTaskTool:
         sees the same @Table/@Metric/@Sql references the parent turn carried.
         """
         node_input = self._build_typed_subagent_input(node, prompt, db_ctx=db_ctx)
+        from datus.schemas.gen_visual_dashboard_models import GenVisualDashboardNodeInput
+        from datus.schemas.gen_visual_report_models import GenVisualReportNodeInput
+        from datus.tools.func_tool._visual_artifact_target import selected_visual_slug
+
+        if isinstance(node_input, (GenVisualReportNodeInput, GenVisualDashboardNodeInput)):
+            parent_input = getattr(self._parent_node, "input", None)
+            original = self._string_attr(parent_input, "user_message")
+            if original:
+                # A parent can rephrase the task, drop the Studio attachment or retry
+                # the child entirely. Preserve the originating turn for edit history.
+                if self._visual_parent_input is not parent_input:
+                    self._visual_parent_input = parent_input
+                    self._visual_intent_timestamp = node_input.intent_timestamp
+                node_input.intent_timestamp = self._visual_intent_timestamp
+                node_input.intent_message = original
+            kind = "report" if isinstance(node_input, GenVisualReportNodeInput) else "dashboard"
+            target = selected_visual_slug(parent_input, kind)
+            fallback = self._string_attr(parent_input, "artifact_slug")
+            if not target and fallback:
+                other = "dashboard" if kind == "report" else "report"
+                if not selected_visual_slug(parent_input, other):
+                    target = fallback
+            setattr(node_input, f"{kind}_slug", target)
         at_ctx = self._parent_at_context()
         node_input = apply_at_context(
             node_input,
@@ -1331,11 +1398,15 @@ class SubAgentTaskTool:
                     "business_validation",
                     "validation",
                     "reconciliation",
+                    "task_description",
+                    "error_code",
                 )
                 if output_payload is not None and key in output_payload
             }
             if configurable and output_payload is not None:
-                result_payload = dict(output_payload)
+                # The SDK stringifies tool results before saving them or sending them
+                # to the model. Keep timestamps in the partial trace readable on replay.
+                result_payload = to_jsonable_python(output_payload)
             if session_id:
                 result_payload["session_id"] = session_id
             if subagent_type:
@@ -1421,6 +1492,7 @@ class SubAgentTaskTool:
                 {
                     "response": response,
                     "sql_summary_file": sql_summary_file,
+                    "scope_reference": output.get("scope_reference"),
                     "tokens_used": tokens,
                 }
             )
