@@ -35,6 +35,7 @@ from typing import (
     Set,
     Tuple,
 )
+from weakref import ref
 
 from agents import Tool
 from agents.extensions.memory import AdvancedSQLiteSession
@@ -54,6 +55,7 @@ from datus.agent.node.context_rewriter import (
     build_mid_turn_view,
     detect_item_format,
     estimate_items_tokens,
+    recent_user_history,
 )
 from datus.agent.node.node import Node
 from datus.cli.execution_state import ExecutionInterrupted, InteractionBroker, InterruptController, PendingInputQueue
@@ -81,6 +83,7 @@ if TYPE_CHECKING:
     from datus.agent.workflow import Workflow
     from datus.schemas.token_usage import TokenUsage
     from datus.storage.session_state import ContextState
+    from datus.tools.func_tool.database import DBFuncTool
     from datus.tools.func_tool.fs_path_policy import PathAllowlist
     from datus.tools.permission.permission_manager import PermissionManager
     from datus.tools.skill_tools.skill_manager import SkillManager
@@ -440,15 +443,29 @@ class AgenticNode(Node):
                 self._session_manager = SessionManager(session_dir=base_dir, scope=user_scope)
         return self._session_manager
 
+    def _retire_db_func_tool(self, *tools: Optional[DBFuncTool]) -> None:
+        """Schedule each superseded database tool for release once."""
+        jobs = {
+            identity: (tool_ref, job)
+            for identity, (tool_ref, job) in getattr(self, "_database_close_jobs", {}).items()
+            if tool_ref() is not None or not job.done()
+        }
+        self._database_close_jobs = jobs
+        for tool in tools:
+            if tool is not None and id(tool) not in jobs:
+                jobs[id(tool)] = (ref(tool), DATABASE_CLEANUP.submit(tool.close))
+
     async def aclose(self) -> None:
         """Release resources owned by this finished node, leaving shared models alone."""
-        db_tool = getattr(self, "db_func_tool", None)
-        if db_tool is not None:
-            job = getattr(self, "_database_close_job", None)
-            if job is None:
-                job = DATABASE_CLEANUP.submit(db_tool.close)
-                self._database_close_job = job
-            await AgenticNode._wait_for_database_release(job)
+        AgenticNode._retire_db_func_tool(
+            self,
+            getattr(self, "db_func_tool", None),
+            getattr(getattr(self, "reference_template_tools", None), "db_func_tool", None),
+        )
+        if self._database_close_jobs:
+            await asyncio.gather(
+                *(AgenticNode._wait_for_database_release(job) for _, job in self._database_close_jobs.values())
+            )
         from datus.models.session_manager import close_in_worker_thread
 
         session = getattr(self, "_session", None)
@@ -1290,16 +1307,16 @@ class AgenticNode(Node):
         """Canonical identifier for this node's underlying class.
 
         ``get_node_name()`` may return a per-instance alias when a subagent is
-        registered under a custom id (e.g. ``my_dashboard`` backed by
-        ``GenDashboardAgenticNode``). Scoping mechanisms like
+        registered under a custom id (e.g. ``my_report`` backed by
+        ``GenVisualReportAgenticNode``). Scoping mechanisms like
         ``SkillMetadata.allowed_agents`` need a stable class-level identifier so
-        a whitelist written against the canonical class (``gen_dashboard``)
+        a whitelist written against the canonical class (``gen_visual_report``)
         still applies to all aliases of that class.
 
         Resolution order:
         1. ``type(self).NODE_NAME`` if the subclass declares it — the
-           recommended form, used by ``gen_dashboard``, ``gen_table``,
-           ``scheduler``, ``gen_skill`` etc.
+           recommended form, used by ``gen_visual_report``, ``gen_table``,
+           ``gen_skill`` etc.
         2. Otherwise derive from the class name via the *base*
            ``AgenticNode.get_node_name`` (e.g. ``ExploreAgenticNode`` →
            ``explore``). This is the safety net for alias-capable subclasses
@@ -1320,14 +1337,9 @@ class AgenticNode(Node):
         if getattr(self, "defer_model_output", False) is True:
             source["_defer_model_output"] = True
         if source["_node_class"] == "chat":
-            config = getattr(self, "node_config", None) or {}
-            version = (
-                getattr(user_input, "prompt_version", None)
-                or config.get("prompt_version")
-                or getattr(getattr(self, "agent_config", None), "prompt_version", None)
-            )
+            template_name, version = self._resolve_system_prompt_template(getattr(user_input, "prompt_version", None))
             source.update(
-                _system_prompt_template=self._system_prompt_template_name(),
+                _system_prompt_template=template_name,
                 _prompt_version=str(version or ""),
             )
         return source
@@ -1338,6 +1350,9 @@ class AgenticNode(Node):
         if version is None:
             version = getattr(getattr(self, "agent_config", None), "prompt_version", None)
         return version
+
+    def _resolve_system_prompt_template(self, prompt_version: Optional[str]) -> tuple[str, Optional[str]]:
+        return self._system_prompt_template_name(), self._resolve_system_prompt_version(prompt_version)
 
     def _system_prompt_snapshot_meta(self, prompt_version: Optional[str]) -> Dict[str, str]:
         """Identity keys that invalidate the cached system-prompt snapshot.
@@ -1360,7 +1375,7 @@ class AgenticNode(Node):
         unbinds or renames a source, even if the current target stays the same.
         """
         agent_config = getattr(self, "agent_config", None)
-        version = self._resolve_system_prompt_version(prompt_version)
+        template_name, version = self._resolve_system_prompt_template(prompt_version)
         # A node-level model override (``node_config.model``) pins the
         # effective model regardless of the agent-level target, so it must be
         # the identity when set — otherwise a /model switch that doesn't
@@ -1390,7 +1405,7 @@ class AgenticNode(Node):
 
             prompt_manager = get_prompt_manager(agent_config=agent_config)
             template_digest = prompt_manager.template_fingerprint(
-                self._system_prompt_template_name(),
+                template_name,
                 version=version,
             )
         except (AttributeError, FileNotFoundError, ValueError, TypeError):
@@ -1429,7 +1444,7 @@ class AgenticNode(Node):
             # until a compact or /clear. Snapshots written before this key
             # existed miss the comparison and rebuild once, which is the safe
             # direction.
-            "system_prompt_template": self._system_prompt_template_name(),
+            "system_prompt_template": template_name,
             "prompt_version": str(version or ""),
             "model_name": model_id,
             "language": str(language or "").strip(),
@@ -1535,11 +1550,9 @@ class AgenticNode(Node):
         Returns:
             System prompt string loaded from the template
         """
-        version = self._resolve_system_prompt_version(prompt_version)
+        template_name, version = self._resolve_system_prompt_template(prompt_version)
 
         root_path = self._resolve_workspace_root()
-
-        template_name = self._system_prompt_template_name()
 
         render_kwargs: Dict[str, Any] = {
             "agent_config": self.agent_config,
@@ -2372,9 +2385,8 @@ class AgenticNode(Node):
         the summary stays recoverable, (2) render the structured prompt with
         the j2 template, (3) run a single-turn generation with the node's
         own system instruction so the summary stays grounded in this node's
-        identity, (4) clear the session and persist the summary as a single
-        assistant ``output_text`` message with the JSONL recovery pointer
-        appended by host code (the LLM never authors the pointer line).
+        identity, (4) replace the session with recent user text followed
+        by the assistant summary and the host-provided recovery references.
         """
         self._ensure_compact_state()
         try:
@@ -2418,8 +2430,10 @@ class AgenticNode(Node):
             str(history_jsonl_path) if history_jsonl_path else "",
             self._tool_result_references(items),
         )
+        view = recent_user_history(items, item_format, self._compact_cfg.major.user_message_max_chars)
+        view.append(build_assistant_item(continuation, item_format))
         try:
-            await self._replace_session_items([build_assistant_item(continuation, item_format)], mode="major")
+            await self._replace_session_items(view, mode="major")
         except Exception as persist_err:
             logger.error("Failed to persist major-compact continuation: %s", persist_err)
             return {
@@ -2430,12 +2444,7 @@ class AgenticNode(Node):
                 "summary_token": summary_token,
             }
 
-        # Reset the high-water mark — the prior history is now collapsed into
-        # a single assistant continuation message, so the next minor pass
-        # starts scanning from the top of the rewritten session.
-        self._compacted_until = 0
-
-        compact_metrics(items_before=len(items), items_after=1, summary_chars=len(summary))
+        compact_metrics(items_before=len(items), items_after=len(view), summary_chars=len(summary))
         return {
             "mode": "major",
             "reason": reason,
@@ -2702,7 +2711,7 @@ class AgenticNode(Node):
            ``keep_recent_tool_results`` (lossless, no LLM call); re-estimate.
         2. **major** — if still at or above ``major.token_threshold``, summarize
            the (archived) view and rebuild it as
-           ``[this turn's user request(s)] + [assistant summary] + [user resume]``.
+           ``[recent user text] + [this turn's request(s)] + [assistant summary] + [user resume]``.
 
         Whatever survives is persisted with an atomic history replacement so
         SQLite mirrors the new view; a persistence failure leaves the original
@@ -2799,6 +2808,7 @@ class AgenticNode(Node):
                             continuation,
                             item_format=item_format,
                             turn_request=turn_request,
+                            history_max_chars=cfg.major.user_message_max_chars,
                         )
                         result.update(
                             mode="major",
@@ -2985,8 +2995,6 @@ class AgenticNode(Node):
             "concept_catalog_prompt_limit",
             "sql_file_threshold",
             "sql_preview_lines",
-            "bi_platform",
-            "scheduler_service",
             "subagents",
             # Read by ask_report / ask_dashboard nodes to resolve the
             # bound artifact directory at startup.
@@ -3082,7 +3090,7 @@ class AgenticNode(Node):
         The permission manager uses global config from agent.yml and node-specific
         overrides to control access to tools/MCP/skills with allow/deny/ask levels.
 
-        ``execution_mode="workflow"`` nodes (``/bootstrap``, scheduler subagents,
+        ``execution_mode="workflow"`` nodes (``/bootstrap``, job subagents,
         ``auto_create``, etc.) ignore the user's profile and run under a fresh
         ``dangerous`` profile. Combined with the non-interactive ``PermissionHooks``
         gate (see :meth:`_ensure_permission_hooks`), this means workflow flows
@@ -3103,7 +3111,7 @@ class AgenticNode(Node):
             # setting ``agent_config.workflow_permission_profile`` (the
             # configured or ``--permission-mode`` profile), so ``datus -p``
             # only auto-runs what the profile's allow rules cover. Unattended
-            # flows (bootstrap, scheduler, benchmarks) leave it ``None`` and
+            # flows (bootstrap, jobs, benchmarks) leave it ``None`` and
             # keep the historical dangerous baseline. isinstance guards
             # against mocked agent_configs in tests.
             workflow_profile = getattr(self.agent_config, "workflow_permission_profile", None)
@@ -3371,12 +3379,6 @@ class AgenticNode(Node):
     @staticmethod
     def _merge_skill_patterns(existing_skills: Any, injected_skills: List[str]) -> str:
         """Merge runtime-injected skill patterns into the user's configured list.
-
-        Platform-aware subagents (``scheduler``, ``gen_dashboard``, etc.) need to
-        append a ``{platform}-*`` skill based on config without overriding the
-        user's ``skills:`` yml entry. This helper merges the two sources,
-        deduplicates, and returns the canonical comma-separated string that
-        ``_setup_skill_func_tools`` expects.
 
         Args:
             existing_skills: Value of ``node_config["skills"]`` — either a
@@ -4059,9 +4061,10 @@ class AgenticNode(Node):
             # ``finalize_warnings``) and those mutations land in the
             # ``final_action`` dump below because ``model_dump()`` runs
             # after the hook is fully consumed.
-            async for progress_action in self._stream_post_build(ctx, result):
-                ahm.add_action(progress_action)
-                yield progress_action
+            async with aclosing(self._stream_post_build(ctx, result)) as post_build:
+                async for progress_action in post_build:
+                    ahm.add_action(progress_action)
+                    yield progress_action
 
             final_action = ActionHistory.create_action(
                 role=ActionRole.ASSISTANT,

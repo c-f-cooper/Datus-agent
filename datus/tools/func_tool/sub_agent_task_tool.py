@@ -36,6 +36,7 @@ from datus.schemas.agent_models import ScopedContext, SubAgentConfig
 from datus.schemas.at_context import apply_at_context
 from datus.tools.func_tool.base import FuncToolResult, parse_tool_args, write_back_tool_args
 from datus.tools.registry.contracts import definition_from_callable, registered_function_tool, tool_contract
+from datus.utils.async_utils import drain_cleanup
 from datus.utils.constants import SYS_SUB_AGENTS
 from datus.utils.exceptions import DatusException
 from datus.utils.loggings import get_logger
@@ -119,7 +120,15 @@ BUILTIN_SUBAGENT_DESCRIPTIONS = {
         "Prompt: provide the question directly. "
         "Returns JSON with {response, markdown_report, tokens_used}."
     ),
-    "decision_analysis": "Create or revise a decision rule file for sample evaluation in the project IDE.",
+    "decision_analysis": (
+        "Create, revise and preview a saved decision. For edits, delegate the original title and requested "
+        "changes directly. The specialist can resolve the exact title via read_decision(decision_name=...). "
+        "Pass decision_datasource with the exact project "
+        "datasource identifier, including on resume. For trials without subjects, first ask which names to check. "
+        "Resolve names via authorized read-only lookups on the bound datasource. Clarify ambiguous matches, "
+        "never guess IDs or default to all. Pass verified keys, original date, raw parameters and fileDigest. "
+        "Keep fixed time windows literal unless the user explicitly requests adjustable periods."
+    ),
     "gen_visual_report": (
         "Produce a visualizable report artifact under "
         "<project_root>/reports/<id>/ (render/*.jsx + queries/<slug>.sql/.json). "
@@ -301,6 +310,10 @@ class SubAgentTaskTool:
                     "type": "string",
                     "description": "A short one-line summary of the task goal (shown in compact display)",
                 },
+                "decision_datasource": {
+                    "type": "string",
+                    "description": "For decision_analysis and its aliases. Set the target datasource explicitly when known.",
+                },
                 "session_id": {
                     "type": "string",
                     "description": (
@@ -359,6 +372,7 @@ class SubAgentTaskTool:
         description: str = "",
         call_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        decision_datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """Execute a subagent task of the given *type*.
 
@@ -376,7 +390,12 @@ class SubAgentTaskTool:
 
         try:
             return await self._execute_node(
-                type, prompt, description=description, call_id=call_id, session_id=session_id
+                type,
+                prompt,
+                description=description,
+                call_id=call_id,
+                session_id=session_id,
+                decision_datasource=decision_datasource,
             )
         except Exception as e:
             logger.error(f"Task tool execution error (type={type}): {e}")
@@ -761,13 +780,17 @@ class SubAgentTaskTool:
         description: str = "",
         call_id: Optional[str] = None,
         session_id: Optional[str] = None,
+        decision_datasource: Optional[str] = None,
     ) -> FuncToolResult:
         """Execute a subagent by running an AgenticNode's execute_stream."""
         # Validate subagent type against the allowlist to prevent privilege escalation.
         # Normalize the LLM-supplied value first — strip whitespace/newlines and the
         # surrounding quotes some models wrap around string arguments — before
         # comparing against the discoverable allowlist.
-        allowed_types = self._get_available_types()
+        # Admission needs a concrete source even when the caller omitted the optional target.
+        allowed_types = self._get_available_types(
+            decision_datasource=decision_datasource or self.agent_config.current_datasource or ""
+        )
         raw_subagent_type = subagent_type
         normalized = subagent_type.strip().strip("\"'") if isinstance(subagent_type, str) else subagent_type
         if normalized in allowed_types:
@@ -788,7 +811,7 @@ class SubAgentTaskTool:
                 ),
             )
 
-        effective_cfg = self._resolve_effective_sub_agent_config(subagent_type)
+        effective_cfg = self._resolve_effective_sub_agent_config(subagent_type, decision_datasource=decision_datasource)
         inherited_parent = self._resolve_inherited_memory_node(subagent_type)
         inherited_cm = inherited_memory(subagent_type, inherited_parent) if inherited_parent else nullcontext()
 
@@ -825,205 +848,207 @@ class SubAgentTaskTool:
                     )
 
             node = self._create_node(subagent_type, session_id=session_id)
-
-            # Nest this subagent's session under the launching main session so the
-            # parent LLM can later resume by passing back the returned session_id.
-            # Path: {sessions_dir}/{user_scope}/{parent_session_id}/{subagent_session_id}.db
-            parent_sid = getattr(self._parent_node, "session_id", None)
-            if isinstance(parent_sid, str) and parent_sid:
-                try:
-                    SessionManager._validate_session_id(parent_sid)
-                except ValueError:
-                    logger.warning(
-                        "Parent session_id %r failed validation; falling back to flat layout",
-                        parent_sid,
-                    )
-                else:
-                    self._nest_session(node, parent_sid)
-
-            # Verify the .db file actually exists after session_subdir is wired up
-            # — session_manager resolves the nested directory layout per
-            # ``AgenticNode.session_manager``.
-            if session_id is not None and not node.session_manager.session_exists(session_id):
-                return FuncToolResult(
-                    success=0,
-                    error=(
-                        f"session_id {session_id!r} not found on disk under the current "
-                        "main session. It may have been cleaned up or never existed."
-                    ),
-                )
-
-            # Set input on the node, then refresh DB-backed tools so connector
-            # routing follows the inherited physical database as well.
-            db_ctx = self._parent_db_context()
-            node.input = self._build_node_input(node, prompt, db_ctx=db_ctx)
-            if session_id is not None:
-                from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
-
-                if isinstance(node, GenTableAgenticNode):
-                    target_error = node.continuation_target_error()
-                    if target_error:
-                        return self._convert_to_func_result(
-                            {"success": False, "error": target_error, "blocker_code": "table_target_unverified"},
-                            session_id=session_id,
-                            subagent_type=subagent_type,
-                            configurable=False,
-                        )
-            self._refresh_node_db_tools(node, db_ctx)
-
-            # Inject parent's InteractionBroker so that sub-agent INTERACTION
-            # actions are routed through the parent's broker queue.  When injected,
-            # we call execute_stream() (not execute_stream_with_interactions()) to
-            # avoid dual-consuming the same broker.fetch() stream.
-            if self._interaction_broker is not None:
-                self._inject_broker(node, self._interaction_broker)
-
-            self._inherit_pending_input_queue(node)
-
-            # Propagate proxy tool config from parent node so sub-agent tools are
-            # also proxied.  Uses the parent's tool_channel so stdin dispatch can
-            # resolve futures for both parent and sub-agent tools.
-            # Note: apply_proxy_tools internally detects fs-dependent nodes and
-            # excludes their filesystem_tools category from proxying.
-            if self._parent_node and self._parent_node.proxy_tool_patterns:
-                from datus.tools.proxy.proxy_tool import apply_proxy_tools
-
-                apply_proxy_tools(node, self._parent_node.proxy_tool_patterns, channel=self._parent_node.tool_channel)
-
-            from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext, apply_semantic_plan_review
-
-            review_context = getattr(self._parent_node, "semantic_plan_review_context", None)
-            if isinstance(review_context, SemanticPlanReviewContext):
-                apply_semantic_plan_review(node, context=review_context)
-
-            # Iterate the async generator directly (we're already in async context)
-            action_history_manager = ActionHistoryManager()
-            final_output = None
-            terminal_failure = None
-            task_label = (description or "").strip() or subagent_type
-
-            # When parent broker is injected, INTERACTION actions flow through the
-            # parent's broker.fetch() → parent merge → CLI, so we must NOT consume
-            # the sub-agent's own broker (that would dual-consume the injected
-            # stream). We still merge the sub-agent's ``action_bus`` though: hook-
-            # enqueued actions — notably ``TokenUsageHook``'s per-call
-            # ``token_usage`` — are delivered via ``action_bus.put`` and would
-            # otherwise never be yielded by the bare ``execute_stream`` (which only
-            # surfaces ``_stream_once`` output). Without this merge the parent never
-            # sees the sub-agent's token usage and its pinned-header counter stays 0.
-            if self._interaction_broker is not None:
-                node.action_bus.reset()
-                stream = node.action_bus.merge(node.execute_stream(action_history_manager))
-            else:
-                stream = node.execute_stream_with_interactions(action_history_manager)
-
-            stream_start_time = datetime.now()
-            tool_count = 0
-            subagent_status = ActionStatus.SUCCESS
-            first_user_seen = False
-
             try:
-                async for action in stream:
-                    # Inject _task_description into the first USER action for display
-                    if not first_user_seen and action.role == ActionRole.USER:
-                        if description:
-                            if action.input is None:
-                                action.input = {}
-                            if isinstance(action.input, dict):
-                                action.input["_task_description"] = description
-                        first_user_seen = True
-
-                    terminal_error = (
-                        action.role == ActionRole.ASSISTANT
-                        and action.status == ActionStatus.FAILED
-                        and getattr(action, "depth", 0) == 0
-                    )
-                    if terminal_error:
-                        output = action.output if isinstance(action.output, dict) else {}
-                        detail = output.get("error") or action.messages or "The subagent did not complete the task."
-                        terminal_failure = self._task_failure(task_label, detail, output)
-
-                    # Forward sub-action to the ActionBus (real-time CoT streaming)
-                    if self._action_bus is not None:
-                        # The yielded action is also stored in the child node's
-                        # ActionHistoryManager. Keep that root-level history
-                        # intact so child-local accounting (for example,
-                        # _extract_total_tokens) can still find depth=0 actions.
-                        forwarded_action = action.model_copy()
-                        if (
-                            getattr(node.agent_config, "_client_source", None) == "web"
-                            and action.role == ActionRole.TOOL
-                            and isinstance(action.input, dict)
-                            and "_proxied" not in action.input
-                        ):
-                            # Preserve the producing node's executor through parent forwarding.
-                            forwarded_action.input = {
-                                **action.input,
-                                "_proxied": action.input.get("function_name") in node.proxied_tool_names,
-                            }
-                        if terminal_error:
-                            forwarded_action.output = terminal_failure
-                            forwarded_action.input = {
-                                **(action.input if isinstance(action.input, dict) else {}),
-                                "_error_reported_by_task_result": True,
-                            }
-                        forwarded_action.depth = 1
-                        if call_id:
-                            forwarded_action.parent_action_id = call_id
-                        logger.debug(
-                            "SubAgentTaskTool bus.put",
-                            action_type=forwarded_action.action_type,
-                            role=str(forwarded_action.role),
-                            status=str(forwarded_action.status),
+                # Nest this subagent's session under the launching main session so the
+                # parent LLM can later resume by passing back the returned session_id.
+                # Path: {sessions_dir}/{user_scope}/{parent_session_id}/{subagent_session_id}.db
+                parent_sid = getattr(self._parent_node, "session_id", None)
+                if isinstance(parent_sid, str) and parent_sid:
+                    try:
+                        SessionManager._validate_session_id(parent_sid)
+                    except ValueError:
+                        logger.warning(
+                            "Parent session_id %r failed validation; falling back to flat layout",
+                            parent_sid,
                         )
-                        self._action_bus.put(forwarded_action)
+                    else:
+                        self._nest_session(node, parent_sid)
 
-                    if action.role == ActionRole.TOOL:
-                        tool_count += 1
+                # Verify the .db file actually exists after session_subdir is wired up
+                # — session_manager resolves the nested directory layout per
+                # ``AgenticNode.session_manager``.
+                if session_id is not None and not node.session_manager.session_exists(session_id):
+                    return FuncToolResult(
+                        success=0,
+                        error=(
+                            f"session_id {session_id!r} not found on disk under the current "
+                            "main session. It may have been cleaned up or never existed."
+                        ),
+                    )
 
-                    if action.status == ActionStatus.FAILED:
-                        subagent_status = ActionStatus.FAILED
-                        if action.output:
-                            final_output = action.output
-                    elif action.status == ActionStatus.SUCCESS and action.output:
-                        final_output = action.output
-                        subagent_status = ActionStatus.SUCCESS
-            except Exception as e:
-                # Surface the failure as an envelope (not a re-raise) so the
-                # parent agent can resume the partial subagent session via
-                # the returned session_id — e.g. when MaxTurnsExceeded
-                # interrupts a long workflow mid-task.
-                subagent_status = ActionStatus.FAILED
-                logger.error(
-                    "Subagent stream error (type=%s, session_id=%s): %s",
-                    subagent_type,
-                    getattr(node, "session_id", None),
-                    e,
-                    exc_info=True,
+                # Set input on the node, then refresh DB-backed tools so connector
+                # routing follows the inherited physical database as well.
+                # Physical coordinates from the parent do not belong to a different source.
+                db_ctx = (
+                    {}
+                    if decision_datasource and decision_datasource != self.agent_config.current_datasource
+                    else self._parent_db_context()
                 )
-                terminal_failure = self._task_failure(task_label, f"Subagent stream failed: {e}")
-            finally:
-                if terminal_failure is not None:
-                    final_output = terminal_failure
-                    subagent_status = ActionStatus.FAILED
-                self._emit_complete_action(
-                    subagent_type,
-                    call_id,
-                    stream_start_time,
-                    tool_count,
-                    subagent_status,
-                    error=terminal_failure["error"] if terminal_failure is not None else None,
-                )
-                # Release in-memory handles WITHOUT deleting the .db file — the parent
-                # LLM may resume this session_id on a later turn.
+                node.input = self._build_node_input(node, prompt, db_ctx=db_ctx)
+                if session_id is not None:
+                    from datus.agent.node.gen_table_agentic_node import GenTableAgenticNode
+
+                    if isinstance(node, GenTableAgenticNode):
+                        target_error = node.continuation_target_error()
+                        if target_error:
+                            return self._convert_to_func_result(
+                                {"success": False, "error": target_error, "blocker_code": "table_target_unverified"},
+                                session_id=session_id,
+                                subagent_type=subagent_type,
+                                configurable=False,
+                            )
+                self._refresh_node_db_tools(node, db_ctx)
+
+                # Inject parent's InteractionBroker so that sub-agent INTERACTION
+                # actions are routed through the parent's broker queue.  When injected,
+                # we call execute_stream() (not execute_stream_with_interactions()) to
+                # avoid dual-consuming the same broker.fetch() stream.
+                if self._interaction_broker is not None:
+                    self._inject_broker(node, self._interaction_broker)
+
+                self._inherit_pending_input_queue(node)
+
+                # Propagate proxy tool config from parent node so sub-agent tools are
+                # also proxied.  Uses the parent's tool_channel so stdin dispatch can
+                # resolve futures for both parent and sub-agent tools.
+                # Note: apply_proxy_tools internally detects fs-dependent nodes and
+                # excludes their filesystem_tools category from proxying.
+                if self._parent_node and self._parent_node.proxy_tool_patterns:
+                    from datus.tools.proxy.proxy_tool import apply_proxy_tools
+
+                    apply_proxy_tools(
+                        node, self._parent_node.proxy_tool_patterns, channel=self._parent_node.tool_channel
+                    )
+
+                from datus.tools.proxy.semantic_plan_review import SemanticPlanReviewContext, apply_semantic_plan_review
+
+                review_context = getattr(self._parent_node, "semantic_plan_review_context", None)
+                if isinstance(review_context, SemanticPlanReviewContext):
+                    apply_semantic_plan_review(node, context=review_context)
+
+                # Iterate the async generator directly (we're already in async context)
+                action_history_manager = ActionHistoryManager()
+                final_output = None
+                terminal_failure = None
+                task_label = (description or "").strip() or subagent_type
+
+                # When parent broker is injected, INTERACTION actions flow through the
+                # parent's broker.fetch() → parent merge → CLI, so we must NOT consume
+                # the sub-agent's own broker (that would dual-consume the injected
+                # stream). We still merge the sub-agent's ``action_bus`` though: hook-
+                # enqueued actions — notably ``TokenUsageHook``'s per-call
+                # ``token_usage`` — are delivered via ``action_bus.put`` and would
+                # otherwise never be yielded by the bare ``execute_stream`` (which only
+                # surfaces ``_stream_once`` output). Without this merge the parent never
+                # sees the sub-agent's token usage and its pinned-header counter stays 0.
+                if self._interaction_broker is not None:
+                    node.action_bus.reset()
+                    stream = node.action_bus.merge(node.execute_stream(action_history_manager))
+                else:
+                    stream = node.execute_stream_with_interactions(action_history_manager)
+
+                stream_start_time = datetime.now()
+                tool_count = 0
+                subagent_status = ActionStatus.SUCCESS
+                first_user_seen = False
+
                 try:
-                    if node.type in NodeType.CONFIGURABLE_TYPES:
-                        await node.aclose()
-                    elif node._session_manager is not None:
-                        await node._session_manager.aclose_all_sessions()
-                    node._session = None
-                except Exception:
-                    logger.debug("Failed to release sub-agent session handle", exc_info=True)
+                    async for action in stream:
+                        # Inject _task_description into the first USER action for display
+                        if not first_user_seen and action.role == ActionRole.USER:
+                            if description:
+                                if action.input is None:
+                                    action.input = {}
+                                if isinstance(action.input, dict):
+                                    action.input["_task_description"] = description
+                            first_user_seen = True
+
+                        terminal_error = (
+                            action.role == ActionRole.ASSISTANT
+                            and action.status == ActionStatus.FAILED
+                            and getattr(action, "depth", 0) == 0
+                        )
+                        if terminal_error:
+                            output = action.output if isinstance(action.output, dict) else {}
+                            detail = output.get("error") or action.messages or "The subagent did not complete the task."
+                            terminal_failure = self._task_failure(task_label, detail, output)
+
+                        # Forward sub-action to the ActionBus (real-time CoT streaming)
+                        if self._action_bus is not None:
+                            # The yielded action is also stored in the child node's
+                            # ActionHistoryManager. Keep that root-level history
+                            # intact so child-local accounting (for example,
+                            # _extract_total_tokens) can still find depth=0 actions.
+                            forwarded_action = action.model_copy()
+                            if (
+                                getattr(node.agent_config, "_client_source", None) == "web"
+                                and action.role == ActionRole.TOOL
+                                and isinstance(action.input, dict)
+                                and "_proxied" not in action.input
+                            ):
+                                # Preserve the producing node's executor through parent forwarding.
+                                forwarded_action.input = {
+                                    **action.input,
+                                    "_proxied": action.input.get("function_name") in node.proxied_tool_names,
+                                }
+                            if terminal_error:
+                                forwarded_action.output = terminal_failure
+                                forwarded_action.input = {
+                                    **(action.input if isinstance(action.input, dict) else {}),
+                                    "_error_reported_by_task_result": True,
+                                }
+                            forwarded_action.depth = 1
+                            if call_id:
+                                forwarded_action.parent_action_id = call_id
+                            logger.debug(
+                                "SubAgentTaskTool bus.put",
+                                action_type=forwarded_action.action_type,
+                                role=str(forwarded_action.role),
+                                status=str(forwarded_action.status),
+                            )
+                            self._action_bus.put(forwarded_action)
+
+                        if action.role == ActionRole.TOOL:
+                            tool_count += 1
+
+                        if action.status == ActionStatus.FAILED:
+                            subagent_status = ActionStatus.FAILED
+                            if action.output:
+                                final_output = action.output
+                        elif action.status == ActionStatus.SUCCESS and action.output:
+                            final_output = action.output
+                            subagent_status = ActionStatus.SUCCESS
+                except Exception as e:
+                    # Surface the failure as an envelope (not a re-raise) so the
+                    # parent agent can resume the partial subagent session via
+                    # the returned session_id — e.g. when MaxTurnsExceeded
+                    # interrupts a long workflow mid-task.
+                    subagent_status = ActionStatus.FAILED
+                    logger.error(
+                        "Subagent stream error (type=%s, session_id=%s): %s",
+                        subagent_type,
+                        getattr(node, "session_id", None),
+                        e,
+                        exc_info=True,
+                    )
+                    terminal_failure = self._task_failure(task_label, f"Subagent stream failed: {e}")
+                finally:
+                    try:
+                        await drain_cleanup(stream.aclose(), logger=logger, message="Failed to close subagent stream")
+                    finally:
+                        if terminal_failure is not None:
+                            final_output = terminal_failure
+                            subagent_status = ActionStatus.FAILED
+                        self._emit_complete_action(
+                            subagent_type,
+                            call_id,
+                            stream_start_time,
+                            tool_count,
+                            subagent_status,
+                            error=terminal_failure["error"] if terminal_failure is not None else None,
+                        )
+            finally:
+                await drain_cleanup(node.aclose(), logger=logger, message="Failed to close subagent node")
 
         return self._convert_to_func_result(
             final_output,
@@ -1055,7 +1080,9 @@ class SubAgentTaskTool:
             return None
         return resolve_memory_node(parent_name)
 
-    def _resolve_effective_sub_agent_config(self, subagent_type: str) -> SubAgentConfig:
+    def _resolve_effective_sub_agent_config(
+        self, subagent_type: str, *, decision_datasource: str | None = None
+    ) -> SubAgentConfig:
         """Build an effective SubAgentConfig that inherits parent scoped_context when child has none."""
         parent_sc: Optional[ScopedContext] = None
         parent_cfg = getattr(self._parent_node, "node_config", None)
@@ -1076,15 +1103,24 @@ class SubAgentTaskTool:
 
         child_class = child_dict.get("node_class") or child_dict.get("type")
         decision = (child_class or subagent_type) == NodeType.TYPE_DECISION_ANALYSIS
+        if decision_datasource and not decision:
+            raise ValueError("decision_datasource is only valid for decision_analysis.")
         if decision or resolve_configurable_agent(subagent_type, self.agent_config) is not None:
             from datus.agent.node.configurable_scope import DelegatedDecisionConfig, legacy_scope_config
 
             child_dict = legacy_scope_config(child_dict)
             # Configurable agents already have a static spec. The built-in decision
             # node builds its spec at runtime, so retain its declaration as well.
-            if decision and parent_sc is not None and child_dict.get("scoped_context") is not None:
+            if decision and (
+                decision_datasource or (parent_sc is not None and child_dict.get("scoped_context") is not None)
+            ):
                 result = DelegatedDecisionConfig.model_validate(
-                    {**child_dict, "declaration": child_dict["scoped_context"], "scoped_context": parent_sc}
+                    {
+                        **child_dict,
+                        "declaration": child_dict.get("scoped_context") or {},
+                        "scoped_context": parent_sc,
+                        "target_datasource": decision_datasource,
+                    }
                 )
             else:
                 result = SubAgentConfig.model_validate(child_dict)
@@ -1637,6 +1673,9 @@ class SubAgentTaskTool:
                 desc = ""
                 if isinstance(sub_raw, dict):
                     desc = sub_raw.get("agent_description", "") or ""
+                    if (sub_raw.get("node_class") or sub_raw.get("type")) == NodeType.TYPE_DECISION_ANALYSIS:
+                        sources = self._decision_alias_sources(SubAgentConfig.model_validate(sub_raw).scoped_context)
+                        desc = f"{desc} Set decision_datasource to one of {', '.join(sorted(sources))}.".strip()
                 elif hasattr(sub_raw, "agent_description"):
                     desc = getattr(sub_raw, "agent_description", "") or ""
                 lines.append(f"- {t}: {desc}" if desc else f"- {t}")
@@ -1675,17 +1714,18 @@ class SubAgentTaskTool:
 
         return "\n".join(lines)
 
-    def _get_available_types(self) -> List[str]:
+    def _get_available_types(self, *, decision_datasource: str | None = None) -> List[str]:
         """Discover available subagent types, filtered by allowed_subagents and excluding self.
 
+        Without a target, advertise decision aliases across the caller's authorized sources.
         In explicit list mode, unknown types are filtered out with a warning so
         that a misconfigured ``subagents: "foo, bar"`` surfaces as a log message
         instead of a cryptic ``_create_node`` failure at runtime.
         """
+        discoverable = self._discover_all_types(decision_datasource=decision_datasource)
         if self._allowed_subagents is not None:
             # Explicit list mode: filter against the discoverable universe,
             # warn on unknown names, and exclude self.
-            discoverable = self._discover_all_types()
             result: List[str] = []
             for t in self._allowed_subagents:
                 if t == self._parent_node_name:
@@ -1701,7 +1741,7 @@ class SubAgentTaskTool:
             return result
 
         # Wildcard mode (*): all discovered types, excluding self.
-        return [t for t in self._discover_all_types() if t != self._parent_node_name]
+        return [t for t in discoverable if t != self._parent_node_name]
 
     def _current_datasource_has_ontology(self) -> bool:
         """Whether a mapping under ``subject/ontology/`` binds a model of the current datasource."""
@@ -1719,7 +1759,23 @@ class SubAgentTaskTool:
             logger.debug(f"Ontology discovery failed for {datasource!r}: {e}")
             return False
 
-    def _discover_all_types(self) -> List[str]:
+    def _decision_alias_sources(self, child: ScopedContext | None) -> set[str]:
+        """Limit advertised sources to the project and both sides of the delegation."""
+        if child and not child.is_empty and not child.datasource and child.tables_by_datasource is None:
+            return set()
+        sources = set(self.agent_config.services.datasources)
+        parent = getattr(self._parent_node, "node_config", None)
+        caller = ScopedContext.model_validate(parent.get("scoped_context") or {}) if isinstance(parent, dict) else None
+        for scope in (caller, child):
+            if scope is None:
+                continue
+            if scope.tables_by_datasource is not None:
+                sources.intersection_update(scope.tables_by_datasource)
+            elif scope.datasource:
+                sources.intersection_update([scope.datasource])
+        return sources
+
+    def _discover_all_types(self, *, decision_datasource: str | None = None) -> List[str]:
         """Return every subagent type that can currently be instantiated.
 
         'feedback' is a top-level AgenticNode (invoked directly by the CLI/API),
@@ -1748,10 +1804,21 @@ class SubAgentTaskTool:
                 if name in ("chat", "explore", "feedback") or name in SYS_SUB_AGENTS:
                     continue
 
-                # If scoped_context is configured, datasource must match current datasource
+                # Only decision aliases can target a source other than the current one.
                 try:
                     sub_config = SubAgentConfig.model_validate(config)
-                    if sub_config.has_scoped_context() and not sub_config.is_in_datasource(current_datasource):
+                    node_class = sub_config.node_class or (config.get("type") if isinstance(config, dict) else None)
+                    if node_class == NodeType.TYPE_DECISION_ANALYSIS:
+                        scope = sub_config.scoped_context
+                        if decision_datasource is None:
+                            if not self._decision_alias_sources(scope):
+                                continue
+                        elif sub_config.has_scoped_context():
+                            if not sub_config.is_in_datasource(decision_datasource):
+                                continue
+                        elif scope and scope.datasource and decision_datasource != scope.datasource:
+                            continue
+                    elif sub_config.has_scoped_context() and not sub_config.is_in_datasource(current_datasource):
                         continue
                 except Exception as e:
                     logger.debug(f"Skipping invalid subagent config '{name}': {e}")

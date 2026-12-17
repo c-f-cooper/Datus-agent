@@ -1306,6 +1306,40 @@ class TestAllToolsName:
 
 
 class TestAvailableTools:
+    @pytest.mark.parametrize("field", ["tool_description", "name_description"])
+    def test_get_dataset_describes_semantic_name_sources(self, semantic_tools, field):
+        tools = {tool.name: tool for tool in semantic_tools.available_tools()}
+        tool = tools["get_dataset"]
+        description = (
+            tool.description
+            if field == "tool_description"
+            else tool.params_json_schema["properties"]["name"]["description"]
+        )
+        for source in ("get_metric", "``datasets``", "``dimension_datasets``", "search_semantic_objects"):
+            assert source in description
+        description = " ".join(description.replace("`", "").split())
+        assert "semantic dataset name" in description.lower()
+        assert "dataset_name" in description
+        assert "dataset.field" in description
+        assert "the name before (...)" in description
+        assert "Do not infer a dataset name from" in description
+        assert "list_tables" in description
+        assert "physical table names" in description
+
+    def test_get_dataset_documents_wait_before_parallel_calls(self, semantic_tools):
+        tools = {tool.name: tool for tool in semantic_tools.available_tools()}
+        description = " ".join(tools["get_dataset"].description.split())
+
+        assert "verified for the selected datasource" in description
+        assert (
+            "If a dataset name is not yet known, wait for get_metric (when available) or search_semantic_objects "
+            "to return it first. Then issue the calls in parallel" in description
+        )
+
+    def test_list_metrics_points_to_the_datasets_read_by_a_metric(self, semantic_tools):
+        tools = {tool.name: tool for tool in semantic_tools.available_tools()}
+        assert "which datasets it reads" in tools["list_metrics"].description
+
     def test_dosi_runtime_does_not_load_during_tool_registration(self):
         with (
             patch("datus.tools.func_tool.semantic_tools.MetricRAG"),
@@ -1933,9 +1967,11 @@ class TestRenderMetricDetail:
             "- k int = 7 [one of: 1, 7, 30]",
             "- days int = 3 [1..30]",
             "time: metric_time (day, week, month, quarter, year)",
+            "query_hint: Bind declared values in params, not in where.",
         ]
 
-    def test_states_what_a_query_must_add_and_a_snapshot(self):
+    @pytest.mark.parametrize("requires_time_axis", [False, True])
+    def test_states_what_a_query_must_add_and_a_snapshot(self, requires_time_axis):
         from datus.tools.func_tool.semantic_tools import render_metric_detail
 
         detail = {
@@ -1943,7 +1979,7 @@ class TestRenderMetricDetail:
             "kind": "ratio",
             "params": None,
             "required_dimensions": ["scores.item"],
-            "requires_time_axis": True,
+            "requires_time_axis": requires_time_axis,
             "time_granularities": [],
             "window": {
                 "family": "rank",
@@ -1962,22 +1998,46 @@ class TestRenderMetricDetail:
         )
         assert "compares_across: scores.item" in lines
         assert "required: scores.item" in lines
-        assert "requires_time_axis: true" in lines
-        assert lines[-1] == "time: none"
+        assert ("requires_time_axis: true" in lines) is requires_time_axis
+        assert "time: none" in lines
+        hints = [line for line in lines if line.startswith("query_hint:")]
+        assert len(hints) == 1
+        assert ("Group by metric_time" in hints[0]) is requires_time_axis
+        assert "Group value-ordered windows" in hints[0]
+        assert "Use context_filter to narrow the comparison population" in hints[0]
         assert not any(line.startswith(("path:", "params")) for line in lines)
+
+    @pytest.mark.parametrize(
+        "window,expected",
+        [
+            ({"family": "cumulative", "reset": "month"}, "grain independently of the window reset boundary"),
+            ({"family": "offset", "count": 1, "grain": "month"}, "requested current period"),
+        ],
+    )
+    def test_time_window_hints_use_window_metadata(self, window, expected):
+        from datus.tools.func_tool.semantic_tools import render_metric_detail
+
+        detail = {"window": window, "requires_time_axis": True, "time_granularities": ["day", "week", "month"]}
+
+        *_, hint = render_metric_detail(detail).splitlines()
+        assert hint.startswith("query_hint:")
+        assert expected in hint
+        assert "time_granularity" in hint
 
     def test_attribution_line_answers_for_both_tools(self):
         from datus.tools.func_tool.semantic_tools import render_metric_detail
 
+        plain_metric = {**RETURNING_METRIC, "params": []}
         both = {"metrics": {"supported": True}, "dimensions": {"supported": True}}
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": both}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": both}).splitlines()
+        assert len([line for line in lines if line.startswith("query_hint:")]) == 0
         assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions yes"
 
         distinct = {
             "metrics": {"supported": True},
             "dimensions": {"supported": False, "code": "insufficient_state", "message": "counts distinct values"},
         }
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": distinct}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": distinct}).splitlines()
         assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions no (insufficient_state)"
 
         # A distinct count splits only by what its field determines: every
@@ -1992,20 +2052,20 @@ class TestRenderMetricDetail:
                 ],
             },
         }
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": only_by}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": only_by}).splitlines()
         assert lines[-1] == (
             "attribution: attribute_metrics yes; attribute_dimensions only by orders(region, city), stores(store_name)"
         )
         # An empty list says nothing more than a plain yes.
         empty = {"metrics": {"supported": True}, "dimensions": {"supported": True, "only_by": []}}
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": empty}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": empty}).splitlines()
         assert lines[-1] == "attribution: attribute_metrics yes; attribute_dimensions yes"
 
         untimed = {
             "metrics": {"supported": False, "code": "no_time_dimension", "message": "no time field"},
             "dimensions": {"supported": False, "code": "no_time_dimension", "message": "no time field"},
         }
-        lines = render_metric_detail({**RETURNING_METRIC, "attribution": untimed}).splitlines()
+        lines = render_metric_detail({**plain_metric, "attribution": untimed}).splitlines()
         assert lines[-1] == (
             "attribution: attribute_metrics no (no_time_dimension); attribute_dimensions no (no_time_dimension)"
         )
@@ -2557,6 +2617,7 @@ class TestAttributionTools:
             "params",
             "group_by",
             "time_dimension",
+            "datasource",
         }
         assert set(metrics["properties"]) == shared
         assert set(dimensions["properties"]) == shared | {"dimensions", "top_groups"}
@@ -3027,6 +3088,25 @@ def test_grouped_cache_uses_original_datasource_for_workflow_output(grouped_tool
     assert tool.can_use_query_metrics_preview(key, use_query_datasource=True)
     scope.subjects_by_datasource.pop("second")
     assert not tool.can_use_query_metrics_preview(key, use_query_datasource=True)
+
+
+def test_chat_routes_dataset_reads_only_to_unrestricted_project_sources(semantic_tools, monkeypatch):
+    tool = semantic_tools
+    tool.sub_agent_name = "chat"
+    config = tool.agent_config
+    config.services.datasources = {"ns1": object(), "second": object()}
+    config.sub_agent_config.return_value = {}
+    runtimes = {
+        name: Mock(describe_dataset=AsyncMock(return_value={"description": name})) for name in ("ns1", "second")
+    }
+    monkeypatch.setattr(SemanticTools, "_require_runtime", lambda self, _: (runtimes[self._query_datasource()], None))
+    result = tool.get_dataset("orders", datasource="second")
+    assert result.success and "second" in result.result
+    assert "ns1" in tool.get_dataset("orders").result
+    assert not tool.get_dataset("orders", datasource="unknown").success
+    config.sub_agent_config.return_value = {"scoped_context": {"tables_by_datasource": {"ns1": "*"}}}
+    assert not tool.get_dataset("orders", datasource="second").success
+    runtimes["second"].describe_dataset.assert_awaited_once()
 
 
 def test_explicit_current_datasource_uses_turn_runtime(semantic_tools, monkeypatch):

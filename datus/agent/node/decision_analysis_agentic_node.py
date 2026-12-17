@@ -28,11 +28,22 @@ from datus.utils.resource_utils import package_data_path
 class DecisionToolSet(ConfigurableToolSet):
     def select(self, selections: list[str]) -> list[FunctionTool]:
         tools = super().select(selections)
-        factory = getattr(self.node.agent_config, "decision_file_host", None)
-        if factory and (host := factory(self.node.execution_scope)) is not None:
-            authoring = DecisionAuthoringTools(host)
-            for method in (authoring.start_new_decision, authoring.read_decision, authoring.save_decision):
+        config = self.node.agent_config
+        # A project path alone does not confer editor access. The host may deny this scope.
+        factory = getattr(config, "decision_file_host", None)
+        if factory and (files := factory(self.node.execution_scope)) is not None:
+            language = getattr(config, "_request_language", None) or config.language
+            authoring = DecisionAuthoringTools(files, language)
+            methods = [
+                authoring.start_new_decision,
+                authoring.read_decision,
+                authoring.save_decision,
+                authoring.preview_decision,
+            ]
+            for method in methods:
                 tool = trans_to_function_tool(method)
+                if method == authoring.save_decision:
+                    tool.description += f" Write label values in the locale {authoring.locale!r}."
                 tool.__datus_tool_local_only__ = True
                 tools.append(tool)
         return tools
@@ -62,6 +73,14 @@ class DecisionAnalysisAgenticNode(ConfigurableAgenticNode):
                 if not declared.datasource or key == declared.datasource
             }
         current = declared.datasource or caller.datasource or agent_config.current_datasource
+        if isinstance(override, DelegatedDecisionConfig) and override.target_datasource:
+            target = override.target_datasource
+            if target not in sources or target not in agent_config.services.datasources:
+                raise DatusException(
+                    ErrorCode.COMMON_CONFIG_ERROR, message="Decision datasource is outside the allowed scope."
+                )
+            sources = {target: sources[target]}
+            current = target
         # A subject-only source must keep its empty table selection and its subject bound together.
         grouped = declared if declared.subjects_by_datasource is not None else caller
         subjects = grouped.subjects_by_datasource

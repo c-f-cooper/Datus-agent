@@ -6,8 +6,26 @@ import pytest
 
 from datus.agent.node.node_factory import create_interactive_node
 from datus.configuration.scoped_context_overrides import effective_subagent
-from datus.tools.func_tool.decision_authoring_tools import DecisionAuthoringTools
+from datus.tools.decision_files import DecisionFiles
 from datus.tools.func_tool.sub_agent_task_tool import SubAgentTaskTool
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegated", [True, False])
+@pytest.mark.parametrize("denied", [True, False], ids=["denied", "not-configured"])
+async def test_project_root_does_not_grant_editor_tools(real_agent_config, delegated, denied):
+    if denied:
+        real_agent_config.decision_file_host = lambda scope: None
+    node = (
+        SubAgentTaskTool(real_agent_config)._create_node("decision_analysis")
+        if delegated
+        else create_interactive_node("decision_analysis", real_agent_config)
+    )
+    try:
+        names = {tool.name for tool in node._tool_set.select(node.spec.tools)}
+        assert names.isdisjoint({"start_new_decision", "read_decision", "save_decision", "preview_decision"})
+    finally:
+        await node.aclose()
 
 
 @pytest.mark.asyncio
@@ -18,7 +36,7 @@ async def test_project_file_host_follows_execution_scope(real_agent_config, dele
 
     def host(scope):
         seen.append(scope)
-        return SimpleNamespace()
+        return DecisionFiles.for_local(scope)
 
     config.decision_file_host = host
     if delegated:
@@ -27,22 +45,43 @@ async def test_project_file_host_follows_execution_scope(real_agent_config, dele
         node = create_interactive_node("decision_analysis", config)
     try:
         tools = node._tool_set.select(node.spec.tools)
-        assert {"start_new_decision", "read_decision", "save_decision"} <= {tool.name for tool in tools}
+        assert {"start_new_decision", "read_decision", "save_decision", "preview_decision"} <= {
+            tool.name for tool in tools
+        }
         assert seen[-1].allows_file(seen[-1].root / "decisions/reorder/manifest.json")
         assert not seen[-1].allows_file(seen[-1].root / ".datus/config.yml")
     finally:
         await node.aclose()
 
 
-def test_save_returns_host_conflict_as_tool_error():
-    def save(**inputs):
-        assert inputs["base_digest"] == "older"
-        raise ValueError("File changed")
-
-    tools = DecisionAuthoringTools(SimpleNamespace(save=save))
-    result = tools.save_decision("reorder", "code", "model", "en", {}, "older")
-    assert result.success == 0
-    assert result.error == "File changed"
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("request_language", "locale"), [(None, "zh-CN"), ("ja", "ja")])
+async def test_system_prompt_separates_replies_from_saved_label_values(real_agent_config, request_language, locale):
+    real_agent_config.language = "zh-CN"
+    if request_language:
+        real_agent_config._request_language = request_language
+    real_agent_config.decision_file_host = DecisionFiles.for_local
+    node = create_interactive_node("decision_analysis", real_agent_config)
+    try:
+        instructions, response_language = node._get_system_prompt().split("# Response Language")
+        assert "empty sample keys never mean all subjects" in instructions
+        assert "without requiring database IDs" in instructions
+        assert "read_decision with decision_name" in instructions
+        assert "skip the new-decision interview" in instructions
+        assert "unique exact match" in instructions
+        assert "original trial date, raw parameters and fileDigest" in instructions
+        assert "directive for replies, explanatory prose" in instructions
+        assert "saved label values in the locale specified by save_decision" in instructions
+        assert "Chinese (zh-CN)" in response_language
+        assert (
+            "For `save_decision` only, write saved label values in the locale specified by the tool"
+            in response_language
+        )
+        tools = node._tool_set.select(node.spec.tools)
+        save_tool = next(tool for tool in tools if tool.name == "save_decision")
+        assert f"locale {locale!r}" in save_tool.description
+    finally:
+        await node.aclose()
 
 
 @pytest.mark.asyncio
@@ -100,3 +139,85 @@ async def test_delegated_decision_intersects_parent_and_child(real_agent_config,
             assert scope.effective.tables_by_datasource == {source: "schools"}
         finally:
             await node.aclose()
+
+
+@pytest.mark.asyncio
+async def test_decision_task_routes_only_the_authorized_target(real_agent_config):
+    config = real_agent_config
+    original = config.current_datasource
+    config.services.datasources["shop"] = config.current_db_config()
+    task = SubAgentTaskTool(config)
+    parent = {"tables_by_datasource": {original: "*", "shop": "orders"}, "datasource": original}
+    task.set_parent_node(SimpleNamespace(node_config={"scoped_context": parent}))
+    effective = task._resolve_effective_sub_agent_config("decision_analysis", decision_datasource="shop")
+    with effective_subagent("decision_analysis", effective):
+        node = task._create_node("decision_analysis")
+        try:
+            node._tool_set.select(node.spec.tools)
+            assert node.execution_scope.effective.tables_by_datasource == {"shop": "orders"}
+            assert node.semantic_tools._for_datasource("shop")._query_datasource() == "shop"
+            assert config.current_datasource == original
+            assert original in config.services.datasources
+        finally:
+            await node.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restricted", ["parent", "child"])
+async def test_decision_task_rejects_out_of_scope_source(real_agent_config, restricted):
+    config = real_agent_config
+    config.services.datasources["other"] = config.current_db_config()
+    task = SubAgentTaskTool(config)
+    bound = {"scoped_context": {"datasource": config.current_datasource}}
+    if restricted == "parent":
+        task.set_parent_node(SimpleNamespace(node_config=bound))
+    else:
+        config.agentic_nodes["decision_analysis"] = bound
+    result = await task.task(type="decision_analysis", prompt="test", decision_datasource="other")
+    assert not result.success
+    assert "outside" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("class_key", ["node_class", "type"])
+async def test_scoped_decision_alias_checks_target_before_parent_scope(real_agent_config, class_key):
+    config = real_agent_config
+    config.services.datasources["shop"] = config.current_db_config()
+    scope = {"tables_by_datasource": {"shop": "orders"}}
+    config.agentic_nodes["pricing"] = {class_key: "decision_analysis", "scoped_context": scope}
+    config.agentic_nodes["other_sql"] = {class_key: "gen_sql", "scoped_context": scope}
+    task = SubAgentTaskTool(config, allowed_subagents=["pricing", "other_sql"])
+    task.set_parent_node(SimpleNamespace(node_config={"scoped_context": {"datasource": config.current_datasource}}))
+
+    result = await task.task(type="pricing", prompt="test", decision_datasource="shop")
+    assert not result.success and "outside" in result.error
+    assert task._get_available_types(decision_datasource="shop") == ["pricing"]
+    assert task._get_available_types() == []
+    blocked = SubAgentTaskTool(config, allowed_subagents=["explore"])
+    result = await blocked.task(type="pricing", prompt="test", decision_datasource="shop")
+    assert not result.success and "disallowed" in result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("class_key", ["node_class", "type"])
+async def test_decision_alias_discovery_precedes_target_selection(real_agent_config, class_key):
+    config = real_agent_config
+    config.services.datasources["shop"] = config.current_db_config()
+    config.services.datasources["private"] = config.current_db_config()
+    scope = {"tables_by_datasource": {"shop": "orders"}}
+    config.agentic_nodes["pricing"] = {class_key: "decision_analysis", "scoped_context": scope}
+    config.agentic_nodes["other_sql"] = {class_key: "gen_sql", "scoped_context": scope}
+    config.agentic_nodes["restricted"] = {class_key: "decision_analysis", "scoped_context": {"datasource": "private"}}
+    config.agentic_nodes["hidden"] = config.agentic_nodes["pricing"]
+    task = SubAgentTaskTool(config, allowed_subagents=["pricing", "other_sql", "restricted"])
+    parent = {"tables_by_datasource": {config.current_datasource: "*", "shop": "*"}}
+    task.set_parent_node(SimpleNamespace(node_config={"scoped_context": parent}))
+
+    assert task._get_available_types() == ["pricing"]
+    assert task._get_available_types(decision_datasource="shop") == ["pricing"]
+    description = task.available_tools()[0].description
+    assert "- pricing:" in description and "decision_datasource" in description and "shop" in description
+    assert "- hidden" not in description and "- restricted" not in description and "- other_sql" not in description
+    for target in (None, config.current_datasource):
+        result = await task.task(type="pricing", prompt="test", decision_datasource=target)
+        assert not result.success and "disallowed" in result.error

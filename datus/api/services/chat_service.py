@@ -49,6 +49,7 @@ from datus.models.history_archive import TASK_CHILD_UNAVAILABLE, HistoryArchiveR
 from datus.models.session_manager import SessionManager, extract_agent_from_session_id, session_matches_agent
 from datus.schemas.action_history import ActionHistory, ActionRole, ActionStatus
 from datus.utils.artifact_output import session_user_scope
+from datus.utils.async_utils import drain_cleanup
 from datus.utils.config_utils import coerce_positive_int
 from datus.utils.exceptions import DatusException, ErrorCode
 from datus.utils.loggings import get_logger
@@ -187,6 +188,7 @@ def _builtin_chat_prompt_signatures() -> tuple[tuple[str, str, str], ...]:
         ("0.9", "## Output Format\n"),
         ("1.1", "Output format: Return a JSON object"),
         ("1.2", "Output format: Respond directly in markdown"),
+        ("1.3", "Output format: Respond directly in markdown"),
     ):
         try:
             template = (
@@ -510,6 +512,7 @@ class ChatService:
     ) -> Result[CompactSessionData]:
         """Compact a session by loading it into a temporary node and running compaction."""
         session_id = request.session_id
+        node = None
         try:
             # Create a temporary ChatAgenticNode to load the session
             node = ChatAgenticNode(
@@ -547,6 +550,10 @@ class ChatService:
         except Exception as e:
             logger.error(f"Failed to compact session {session_id}: {e}")
             return Result[CompactSessionData](success=False, errorCode="SESSION_COMPACT_ERROR", errorMessage=str(e))
+
+        finally:
+            if node is not None:
+                await drain_cleanup(node.aclose(), logger=logger, message="Failed to close compaction node")
 
     def get_history(
         self, session_id: str, user_id: Optional[str] = None, *, window: Optional[tuple[int, int]] = None
